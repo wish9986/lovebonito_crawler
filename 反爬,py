@@ -1,0 +1,351 @@
+import requests
+import json
+import time
+import os
+import re
+from urllib.parse import urljoin, urlparse
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+import threading
+import logging
+from pathlib import Path
+import hashlib
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.service import Service
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
+
+# 配置区
+BASE_URL = "https://www.lovebonito.com"
+CATEGORY_URL = "https://www.lovebonito.com/intl/shop-all/shop-by-style/the-new-classics?stock.is_in_stock=true"
+IMAGE_DIR = "./images"  # 图片保存路径
+MAX_PRODUCTS = None  # 最大爬取商品数（None表示无限制）
+REQUEST_DELAY = 1.5  # 请求延迟（秒）
+MAX_RETRIES = 3  # 最大重试次数
+WORKERS = 8  # 并发下载线程数
+PROGRESS_FILE = "progress.json"  # 进度记录文件
+PROXY = "http://127.0.0.1:7892"  # 代理设置
+CHROME_DRIVER_PATH = "./chromedriver.exe"  # Chrome驱动路径
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('crawler.log'),
+        logging.StreamHandler()
+    ]
+)
+
+class AntiCrawlDetector:
+    """反爬策略检测器"""
+    
+    def __init__(self, session):
+        self.session = session
+        self.results = {
+            'status_code': None,
+            'response_headers': {},
+            'response_content': '',
+            'captcha_detected': False,
+            'cloudflare_detected': False,
+            'rate_limit_detected': False,
+            'javascript_protection': False,
+            'ip_blocked': False,
+            'cookies_required': False,
+            'session_required': False
+        }
+    
+    def detect_cloudflare(self, response):
+        """检测Cloudflare保护"""
+        cloudflare_indicators = [
+            'cf-chl-bypass',
+            'cf-browser-verification',
+            'cf-chl-riddle',
+            'challenge-platform/h/g',
+            'jschl_vc',
+            'jschl_answer'
+        ]
+        
+        content = response.text.lower()
+        headers = response.headers
+        
+        # 检查响应头
+        if 'cf-ray' in headers or 'cf-cache-status' in headers:
+            self.results['cloudflare_detected'] = True
+        
+        # 检查响应内容
+        for indicator in cloudflare_indicators:
+            if indicator in content:
+                self.results['cloudflare_detected'] = True
+                break
+        
+        return self.results['cloudflare_detected']
+    
+    def detect_captcha(self, response):
+        """检测验证码"""
+        captcha_indicators = [
+            'captcha',
+            'verification',
+            'human verification',
+            'i\'m not a robot',
+            'recaptcha',
+            'hcaptcha'
+        ]
+        
+        content = response.text.lower()
+        
+        for indicator in captcha_indicators:
+            if indicator in content:
+                self.results['captcha_detected'] = True
+                break
+        
+        return self.results['captcha_detected']
+    
+    def detect_rate_limit(self, response):
+        """检测频率限制"""
+        rate_limit_indicators = [
+            (429, 'Too Many Requests'),
+            (403, 'Forbidden'),
+            (503, 'Service Unavailable')
+        ]
+        
+        status_code = response.status_code
+        
+        for code, message in rate_limit_indicators:
+            if status_code == code:
+                self.results['rate_limit_detected'] = True
+                break
+        
+        return self.results['rate_limit_detected']
+    
+    def detect_javascript_protection(self, response):
+        """检测JavaScript保护"""
+        js_indicators = [
+            'document.write',
+            'eval(',
+            'setTimeout',
+            'setInterval',
+            'document.cookie'
+        ]
+        
+        content = response.text
+        
+        for indicator in js_indicators:
+            if indicator in content:
+                self.results['javascript_protection'] = True
+                break
+        
+        return self.results['javascript_protection']
+    
+    def detect_ip_blocked(self, response):
+        """检测IP被封禁"""
+        ip_blocked_indicators = [
+            'ip blocked',
+            'access denied',
+            'your ip has been blocked',
+            'too many requests'
+        ]
+        
+        content = response.text.lower()
+        
+        for indicator in ip_blocked_indicators:
+            if indicator in content:
+                self.results['ip_blocked'] = True
+                break
+        
+        return self.results['ip_blocked']
+    
+    def detect_cookies_required(self, response):
+        """检测是否需要Cookie"""
+        # 检查响应头中的Set-Cookie
+        if 'set-cookie' in response.headers:
+            self.results['cookies_required'] = True
+        
+        return self.results['cookies_required']
+    
+    def detect_session_required(self, response):
+        """检测是否需要会话"""
+        session_indicators = [
+            'session',
+            'csrf',
+            'token',
+            'auth'
+        ]
+        
+        content = response.text.lower()
+        
+        for indicator in session_indicators:
+            if indicator in content:
+                self.results['session_required'] = True
+                break
+        
+        return self.results['session_required']
+    
+    def analyze_response(self, response):
+        """分析响应"""
+        self.results['status_code'] = response.status_code
+        self.results['response_headers'] = dict(response.headers)
+        self.results['response_content'] = response.text
+        
+        # 执行各项检测
+        self.detect_cloudflare(response)
+        self.detect_captcha(response)
+        self.detect_rate_limit(response)
+        self.detect_javascript_protection(response)
+        self.detect_ip_blocked(response)
+        self.detect_cookies_required(response)
+        self.detect_session_required(response)
+        
+        return self.results
+
+class LoveBonitoCrawler:
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1',
+            'Referer': BASE_URL,
+            'Origin': BASE_URL
+        })
+        
+        # 设置代理
+        if PROXY:
+            proxies = {
+                'http': PROXY,
+                'https': PROXY
+            }
+            self.session.proxies.update(proxies)
+        
+        # 确保图片目录存在
+        Path(IMAGE_DIR).mkdir(parents=True, exist_ok=True)
+        
+        # 加载进度
+        self.load_progress()
+        
+        # 初始化队列和锁
+        self.product_queue = Queue()
+        self.lock = threading.Lock()
+        
+        # 初始化Selenium
+        self.setup_selenium()
+    
+    def setup_selenium(self):
+        """设置Selenium"""
+        chrome_options = Options()
+        chrome_options.add_argument("--headless")
+        chrome_options.add_argument("--disable-gpu")
+        chrome_options.add_argument("--no-sandbox")
+        chrome_options.add_argument("--disable-dev-shm-usage")
+        chrome_options.add_argument(f"user-agent={self.session.headers['User-Agent']}")
+        
+        if PROXY:
+            chrome_options.add_argument(f"--proxy-server={PROXY}")
+        
+        try:
+            service = Service(executable_path=CHROME_DRIVER_PATH)
+            self.driver = webdriver.Chrome(service=service, options=chrome_options)
+            self.driver.set_page_load_timeout(30)
+            logging.info("Selenium初始化成功")
+        except Exception as e:
+            logging.error(f"Selenium初始化失败: {str(e)}")
+            self.driver = None
+    
+    def load_progress(self):
+        """加载进度记录"""
+        try:
+            with open(PROGRESS_FILE, 'r') as f:
+                self.progress = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.progress = {
+                'completed_products': [],
+                'completed_pages': [],
+                'downloaded_images': []
+            }
+    
+    def save_progress(self):
+        """保存进度记录"""
+        with open(PROGRESS_FILE, 'w') as f:
+            json.dump(self.progress, f, indent=2)
+    
+    def detect_anti_crawl(self):
+        """检测反爬策略"""
+        logging.info("开始检测反爬策略...")
+        
+        # 创建检测器
+        detector = AntiCrawlDetector(self.session)
+        
+        try:
+            # 发送测试请求
+            response = self.session.get(BASE_URL, timeout=30)
+            
+            # 分析响应
+            results = detector.analyze_response(response)
+            
+            # 输出检测结果
+            logging.info("\n=== 反爬策略检测结果 ===")
+            logging.info(f"状态码: {results['status_code']}")
+            logging.info(f"检测到Cloudflare保护: {results['cloudflare_detected']}")
+            logging.info(f"检测到验证码: {results['captcha_detected']}")
+            logging.info(f"检测到频率限制: {results['rate_limit_detected']}")
+            logging.info(f"检测到JavaScript保护: {results['javascript_protection']}")
+            logging.info(f"检测到IP被封禁: {results['ip_blocked']}")
+            logging.info(f"需要Cookie: {results['cookies_required']}")
+            logging.info(f"需要会话: {results['session_required']}")
+            
+            # 保存响应内容用于分析
+            with open('response_content.html', 'w', encoding='utf-8') as f:
+                f.write(results['response_content'])
+            
+            # 保存响应头
+            with open('response_headers.json', 'w', encoding='utf-8') as f:
+                json.dump(results['response_headers'], f, indent=2)
+            
+            return results
+            
+        except Exception as e:
+            logging.error(f"检测反爬策略失败: {str(e)}")
+            return None
+    
+    def run(self):
+        """运行爬虫"""
+        try:
+            # 检测反爬策略
+            anti_crawl_results = self.detect_anti_crawl()
+            
+            if anti_crawl_results:
+                logging.info("\n根据检测结果，建议采取以下措施：")
+                if anti_crawl_results['cloudflare_detected']:
+                    logging.info("- 网站使用Cloudflare保护，需要处理JavaScript挑战")
+                if anti_crawl_results['captcha_detected']:
+                    logging.info("- 网站有验证码，需要处理验证码")
+                if anti_crawl_results['rate_limit_detected']:
+                    logging.info("- 网站有限流措施，需要增加请求间隔")
+                if anti_crawl_results['javascript_protection']:
+                    logging.info("- 网站有JavaScript保护，需要使用Selenium")
+                if anti_crawl_results['ip_blocked']:
+                    logging.info("- IP可能被封禁，需要更换代理或IP")
+                if anti_crawl_results['cookies_required']:
+                    logging.info("- 需要维护Cookie会话")
+                if anti_crawl_results['session_required']:
+                    logging.info("- 需要维护会话状态")
+            
+            logging.info("\n检测完成！")
+            
+        except KeyboardInterrupt:
+            logging.info("用户中断")
+        except Exception as e:
+            logging.error(f"运行出错: {str(e)}")
+        finally:
+            if self.driver:
+                self.driver.quit()
+
+if __name__ == "__main__":
+    crawler = LoveBonitoCrawler()
+    crawler.run()

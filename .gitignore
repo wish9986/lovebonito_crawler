@@ -1,0 +1,17 @@
+﻿# 忽略运行数据
+progress.json
+*.log
+*.html
+images/
+# 忽略调试文件
+debug_*
+response_*
+graphql_*
+page_*.html
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.DS_Store
